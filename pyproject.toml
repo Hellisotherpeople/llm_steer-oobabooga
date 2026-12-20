@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "llm-steer-oobabooga"
+version = "0.2.0"
+description = "Activation steering extension for oobabooga text-generation-webui using llm_steer"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Allen Roush" }]
+dependencies = []
+
+[project.optional-dependencies]
+oobabooga = [
+    "llm_steer>=2.0",
+    "gradio>=4.0",
+    "transformers>=4.38",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["script.py"]

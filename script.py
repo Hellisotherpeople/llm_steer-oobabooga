@@ -1,177 +1,137 @@
-"""
-An example of extension. It does nothing, but you can add transformations
-before the return statements to customize the webui behavior.
+"""oobabooga text-generation-webui extension for activation steering via llm_steer.
 
-Starting from history_modifier and ending in output_modifier, the
-functions are declared in the same order that they are called at
-generation time.
+Adds a dedicated "LLM Steer" tab to apply, inspect, and reset layer-level
+steering vectors on models loaded with the Transformers backend.
 """
 
-import gradio as gr
-import torch
-from transformers import LogitsProcessor
-from llm_steer import Steer
+from __future__ import annotations
 
+from typing import Any
 
-from modules import chat, shared
-from modules.text_generation import (
-    decode,
-    encode,
-    generate_reply,
-)
+try:
+    import gradio as gr
+except ImportError:  # pragma: no cover - allows offline testing without Gradio
+    gr = None  # type: ignore[assignment]
+
+try:
+    from llm_steer import Steer
+except ImportError:  # pragma: no cover - allows offline testing without llm_steer
+    Steer = None  # type: ignore[assignment]
+
+try:
+    from modules import shared
+except ImportError:  # pragma: no cover - allows importing outside text-generation-webui
+    shared = None  # type: ignore[assignment]
+
 
 params = {
     "display_name": "LLM Steer",
     "is_tab": True,
 }
 
-class MyLogits(LogitsProcessor):
-    """
-    Manipulates the probabilities for the next token before it gets sampled.
-    Used in the logits_processor_modifier function below.
-    """
-    def __init__(self):
-        pass
 
-    def __call__(self, input_ids, scores):
-        # probs = torch.softmax(scores, dim=-1, dtype=torch.float)
-        # probs[0] /= probs[0].sum()
-        # scores = torch.log(probs / (1 - probs))
-        return scores
+def setup() -> None:
+    """Executed once when text-generation-webui imports the extension."""
+    if shared is not None:
+        shared.steered_model = None
 
-def history_modifier(history):
-    """
-    Modifies the chat history.
-    Only used in chat mode.
-    """
-    return history
 
-def state_modifier(state):
-    """
-    Modifies the state variable, which is a dictionary containing the input
-    values in the UI like sliders and checkboxes.
-    """
-    return state
+def _ensure_steered_model() -> tuple[Any | None, str | None]:
+    """Return an active ``Steer`` wrapper bound to the currently loaded model."""
+    if shared is None:
+        return None, "oobabooga shared runtime state is unavailable."
+    if Steer is None:
+        return None, "llm_steer is not installed. Run: pip install llm_steer"
+    if getattr(shared, "model", None) is None or getattr(shared, "tokenizer", None) is None:
+        return None, "No model loaded. Load a model with the Transformers loader first."
 
-def chat_input_modifier(text, visible_text, state):
-    """
-    Modifies the user input string in chat mode (visible_text).
-    You can also modify the internal representation of the user
-    input (text) to change how it will appear in the prompt.
-    """
-    return text, visible_text
+    steered = getattr(shared, "steered_model", None)
+    if steered is None or getattr(steered, "model", None) is not shared.model:
+        steered = Steer(shared.model, shared.tokenizer)
+        shared.steered_model = steered
+    return steered, None
 
-def input_modifier(string, state, is_chat=False):
-    """
-    In default/notebook modes, modifies the whole prompt.
 
-    In chat mode, it is the same as chat_input_modifier but only applied
-    to "text", here called "string", and not to "visible_text".
-    """
-    return string
+def add_steering_vector(layer_idx: Any, coeff: Any, text: str) -> str:
+    """Add a steering vector to the active Transformers model."""
+    if layer_idx is None:
+        return "Error: Layer Index is required."
+    if coeff is None:
+        return "Error: Coefficient is required."
 
-def bot_prefix_modifier(string, state):
-    """
-    Modifies the prefix for the next bot reply in chat mode.
-    By default, the prefix will be something like "Bot Name:".
-    """
-    return string
+    try:
+        parsed_layer = int(layer_idx)
+        parsed_coeff = float(coeff)
+    except (TypeError, ValueError) as exc:
+        return f"Error: invalid numeric input ({exc})."
 
-def tokenizer_modifier(state, prompt, input_ids, input_embeds):
-    """
-    Modifies the input ids and embeds.
-    Used by the multimodal extension to put image embeddings in the prompt.
-    Only used by loaders that use the transformers library for sampling.
-    """
-    return prompt, input_ids, input_embeds
+    if parsed_layer < 0:
+        return "Error: Layer Index must be non-negative."
+    if not text or not str(text).strip():
+        return "Error: Steering Text must be non-empty."
 
-def logits_processor_modifier(processor_list, input_ids):
-    """
-    Adds logits processors to the list, allowing you to access and modify
-    the next token probabilities.
-    Only used by loaders that use the transformers library for sampling.
-    """
-    processor_list.append(MyLogits())
-    return processor_list
+    steered, err = _ensure_steered_model()
+    if err is not None or steered is None:
+        return err or "Unable to initialize steering wrapper."
 
-def output_modifier(string, state, is_chat=False):
-    """
-    Modifies the LLM output before it gets presented.
+    steered.add(layer_idx=parsed_layer, coeff=parsed_coeff, text=str(text))
+    shared.model = steered.model
+    return (
+        f"Steering vector added: Layer {parsed_layer}, "
+        f"Coefficient {parsed_coeff}, Text '{text}'"
+    )
 
-    In chat mode, the modified version goes into history['visible'],
-    and the original version goes into history['internal'].
-    """
-    return string
 
-def custom_generate_chat_prompt(user_input, state, **kwargs):
-    """
-    Replaces the function that generates the prompt from the chat history.
-    Only used in chat mode.
-    """
+def reset_steering_vectors() -> str:
+    """Remove all active steering vectors and detach the wrapper."""
+    if shared is None:
+        return "oobabooga shared runtime state is unavailable."
+    steered = getattr(shared, "steered_model", None)
+    if steered is not None:
+        steered.reset_all()
+        shared.steered_model = None
+        return "All steering vectors reset."
+    return "No active steering vectors to reset."
 
-    result = chat.generate_chat_prompt(user_input, state, **kwargs)
-    return result
 
-def custom_css():
-    """
-    Returns a CSS string that gets appended to the CSS for the webui.
-    """
-    return ''
+def get_steering_vectors() -> str:
+    """Format currently active steering vectors for display in the UI."""
+    if shared is None:
+        return "oobabooga shared runtime state is unavailable."
+    steered = getattr(shared, "steered_model", None)
+    if steered is not None:
+        vectors = steered.get_all()
+        return str(vectors) if vectors else "No steering vectors found."
+    return "No steering vectors found."
 
-def custom_js():
-    """
-    Returns a javascript string that gets appended to the javascript
-    for the webui.
-    """
-    return ''
 
-def setup():
-    """
-    Gets executed only once, when the extension is imported.
-    """
-    shared.steered_model = None
-    pass
+def ui() -> None:
+    """Build the Gradio UI tab inside text-generation-webui."""
+    if gr is None:
+        raise RuntimeError("gradio is required to render the LLM Steer UI.")
 
-def ui():
-    """
-    Gets executed when the UI is drawn. Custom gradio elements and
-    their corresponding event handlers should be defined here.
-
-    To learn about gradio components, check out the docs:
-    https://gradio.app/docs/
-    """
     with gr.Row():
         with gr.Column():
-            layer_idx = gr.Number(label="Layer Index", value=20)
+            layer_idx = gr.Number(label="Layer Index", value=20, precision=0)
             coeff = gr.Number(label="Coefficient", value=0.4)
             text = gr.Textbox(label="Steering Text", value="logical")
             add_button = gr.Button("Add Steering Vector")
-            add_output = gr.Textbox(label="Add Status")
+            add_output = gr.Textbox(label="Add Status", interactive=False)
         with gr.Column():
             reset_button = gr.Button("Reset Steering Vectors")
             get_button = gr.Button("Get Steering Vectors")
-            steering_vectors_output = gr.Textbox(label="Steering Vectors")
+            steering_vectors_output = gr.Textbox(label="Steering Vectors", interactive=False)
 
-    def add_steering_vector(layer_idx, coeff, text):
-        if shared.steered_model is None:
-            shared.steered_model = Steer(shared.model, shared.tokenizer)
-        shared.steered_model.add(layer_idx=int(layer_idx), coeff=float(coeff), text=text)
-        shared.model = shared.steered_model.model
-        return f"Steering vector added: Layer {layer_idx}, Coefficient {coeff}, Text '{text}'"
-
-    def reset_steering_vectors():
-        if shared.steered_model is not None:
-            shared.steered_model.reset_all()
-            shared.steered_model = None
-
-    def get_steering_vectors():
-        if shared.steered_model is not None:
-            steering_vectors = shared.steered_model.get_all()
-            return str(steering_vectors)
-        else:
-            return "No steering vectors found."
-
-    add_button.click(add_steering_vector, inputs=[layer_idx, coeff, text], outputs=[add_output])
-    reset_button.click(reset_steering_vectors)
-    get_button.click(get_steering_vectors, outputs=[steering_vectors_output])
-    pass
+    add_button.click(
+        add_steering_vector,
+        inputs=[layer_idx, coeff, text],
+        outputs=[add_output],
+    )
+    reset_button.click(
+        reset_steering_vectors,
+        outputs=[steering_vectors_output],
+    )
+    get_button.click(
+        get_steering_vectors,
+        outputs=[steering_vectors_output],
+    )
